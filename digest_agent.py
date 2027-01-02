@@ -80,11 +80,12 @@ TOPICS = [
 ]
 
 # "Market Research" = new product/feature launches by publishers, SSPs,
-# exchanges, or DSPs. The only topic allowed (and required) to repeat.
+# exchanges, or DSPs. The only topic allowed to repeat.
 MULTI_TOPIC = "Market Research"
-MULTI_TOPIC_MIN = 2
+MULTI_TOPIC_GOAL = 2    # a preference: on a quiet day there may be no launches at all
 
-MIN_ARTICLES = 5
+MIN_ARTICLES = 5        # asked for
+MIN_TO_SEND = 3         # a short digest beats no digest
 MAX_ARTICLES = 7
 SUMMARY_MIN_WORDS = 220
 SUMMARY_MAX_WORDS = 340
@@ -101,6 +102,7 @@ FALLBACK_WINDOW_HOURS = 120   # widen to 5 days on slow news days
 MIN_CANDIDATES = 18           # widen window if fewer than this survive
 MAX_CANDIDATES_TO_LLM = 26    # cap what we send the model
 ARTICLE_TEXT_CHARS = 2400     # kept per candidate while choosing
+MAX_PER_SOURCE = 6            # so one busy feed can't crowd out the rest
 PICK_CHARS = 900              # shown to the model per candidate while choosing
 
 RSS_FEEDS = [
@@ -224,7 +226,16 @@ def collect_candidates(history: dict) -> list:
         fresh = [c for c in candidates
                  if c["age_hours"] is None or c["age_hours"] <= FALLBACK_WINDOW_HOURS]
     fresh.sort(key=lambda c: c["age_hours"] if c["age_hours"] is not None else 999)
-    return fresh[:MAX_CANDIDATES_TO_LLM]
+    return spread(fresh)
+
+
+def spread(fresh: list) -> list:
+    """The newest candidates, at most MAX_PER_SOURCE from one outlet unless there is room left."""
+    first, extra, used = [], [], {}
+    for c in fresh:
+        used[c["source"]] = used.get(c["source"], 0) + 1
+        (first if used[c["source"]] <= MAX_PER_SOURCE else extra).append(c)
+    return (first + extra)[:MAX_CANDIDATES_TO_LLM]
 
 
 def fetch_article_text(url: str) -> str:
@@ -394,7 +405,7 @@ ALLOWED TOPICS (each story gets exactly one): {", ".join(TOPICS)}.
 
 RULES:
 1. Choose {MAX_ARTICLES} stories if that many are worth reading, and never fewer than {MIN_ARTICLES}.
-2. At least {MULTI_TOPIC_MIN} must be "{MULTI_TOPIC}", each about a different company.
+2. Include {MULTI_TOPIC_GOAL} or more "{MULTI_TOPIC}" stories, each about a different company, if the candidates have them. If not, use what there is. Never give another kind of story this topic.
 3. No other topic may appear twice.
 4. Skip anything that is not about programmatic advertising or ad tech.
 5. Prefer stories with real facts: numbers, named companies, a clear change. Skip opinion pieces and event promotion.
@@ -452,7 +463,7 @@ def extract_json(text: str) -> dict:
 def choose(candidates: list, history: dict, deadline: float) -> tuple[str, list]:
     """Ask the model to pick stories, and check the pick in code."""
     base = prompt = pick_prompt(candidates, history)
-    problems: list = []
+    headline, best, problems = "", [], []
     for attempt in range(3):
         try:
             answer = extract_json(call_llm(prompt, deadline, max_tokens=800))
@@ -463,17 +474,26 @@ def choose(candidates: list, history: dict, deadline: float) -> tuple[str, list]
                     raise ValueError(f"id {i} is not a candidate")
                 stories.append({**candidates[i], "topic": p.get("topic", "")})
             problems = validate_picks(stories)
+            usable = drop_rule_breakers(stories)
+            if len(usable) >= len(best):
+                headline, best = str(answer.get("digest_headline") or ""), usable
+            launches = [s["topic"] for s in stories].count(MULTI_TOPIC)
+            if not problems and attempt == 0 and launches < MULTI_TOPIC_GOAL:  # ask once, never insist
+                problems = [f"Only {launches} '{MULTI_TOPIC}' stories. Look again for real product launches. "
+                            "If there are no more, keep your picks as they are."]
         except (ValueError, AttributeError, TypeError) as e:
             problems = [f"Output was not usable: {e}"]
         if not problems:
-            return str(answer.get("digest_headline") or "Today in ad tech"), stories
+            break
         print(f"[pick {attempt + 1}] {problems}", file=sys.stderr)
-        prompt = base + "\n\nYOUR LAST ANSWER BROKE THESE RULES. Fix them:\n- " + "\n- ".join(problems)
-    raise RuntimeError(f"Could not choose a valid set of stories. Last issues: {problems}")
+        prompt = base + "\n\nYOUR LAST ANSWER HAD THESE PROBLEMS:\n- " + "\n- ".join(problems)
+    if len(best) < MIN_TO_SEND:
+        raise RuntimeError(f"Could not choose {MIN_TO_SEND} stories. Last issues: {problems}")
+    return headline or "Today in ad tech", best
 
 
 def validate_picks(stories: list) -> list:
-    """Topic and count rules. Used on the pick, and again on what survives writing."""
+    """Topic and count rules for the model's pick."""
     problems = []
     if not MIN_ARTICLES <= len(stories) <= MAX_ARTICLES:
         problems.append(f"{len(stories)} stories; need {MIN_ARTICLES} to {MAX_ARTICLES}.")
@@ -483,11 +503,22 @@ def validate_picks(stories: list) -> list:
             problems.append(f"Invalid topic '{t}'.")
         elif t != MULTI_TOPIC and topics.count(t) > 1:
             problems.append(f"Duplicate topic '{t}' (only '{MULTI_TOPIC}' may repeat).")
-    if topics.count(MULTI_TOPIC) < MULTI_TOPIC_MIN:
-        problems.append(f"Only {topics.count(MULTI_TOPIC)} '{MULTI_TOPIC}' stories; need {MULTI_TOPIC_MIN}.")
     if len({normalize_url(s["url"]) for s in stories}) < len(stories):
         problems.append("The same story was chosen twice.")
     return problems
+
+
+def drop_rule_breakers(stories: list) -> list:
+    """The stories that follow the topic rules, so that one bad pick can't stop the digest."""
+    keep, topics, urls = [], set(), set()
+    for s in stories:
+        url = normalize_url(s["url"])
+        if s["topic"] not in TOPICS or url in urls or (s["topic"] in topics and s["topic"] != MULTI_TOPIC):
+            continue
+        topics.add(s["topic"])
+        urls.add(url)
+        keep.append(s)
+    return keep[:MAX_ARTICLES]
 
 
 TEXT_FIELDS = ("title", "in_short", "summary", "context", "why_it_matters", "watch_next")
@@ -560,12 +591,23 @@ def research_digest(history: dict) -> dict:
     sources = research.gather_all(stories)
     print(f"{len(stories)} stories chosen, {sum(map(len, sources))} sources read.")
 
+    errors = []
+
+    def write(pair):
+        try:
+            return write_story(*pair, deadline)
+        except ConfigError:
+            raise
+        except RuntimeError as e:  # one story that can't be written must not stop the others
+            errors.append(str(e))
+            print(f"[story lost] {pair[0]['title'][:60]}: {scrub(e)}", file=sys.stderr)
+
     with ThreadPoolExecutor(max_workers=WRITERS) as pool:
-        written = list(pool.map(lambda pair: write_story(*pair, deadline), zip(stories, sources)))
-    articles = [a for a in written if a]
-    problems = validate_picks(articles)
-    if problems:
-        raise RuntimeError(f"Only {len(articles)} of {len(stories)} stories passed the checks: {problems}")
+        articles = [a for a in pool.map(write, zip(stories, sources)) if a]
+    if len(articles) < MIN_TO_SEND:
+        raise RuntimeError(f"Only {len(articles)} of {len(stories)} stories could be written; need {MIN_TO_SEND}. "
+                           + (f"Last error: {errors[-1]}" if errors else "The rest failed the checks."))
+    print(f"{len(articles)} of {len(stories)} stories written.")
     return {"digest_headline": no_dashes(headline), "articles": articles, "scanned": len(candidates),
             "mentions": research.company_mentions(candidates)}
 
