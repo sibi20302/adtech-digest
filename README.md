@@ -15,7 +15,7 @@ Emails an in-depth programmatic ad tech digest. Built to run every day at 10:00 
 
 ### Rules enforced in code
 
-- 5 to 7 stories, at least 2 of them product launches ("Market Research"), no other topic twice
+- Aims for 5 to 7 stories and sends with as few as 3. No topic twice, except product launches ("Market Research"). It looks for 2 launches, but a day without any still sends
 - Links, outlets and dates come from the feed, so the model cannot invent a source
 - Any number of two or more digits must appear in a source
 - Highlighted figures and chart bars need an exact quote that contains the figure. Without one they are dropped
