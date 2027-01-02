@@ -167,7 +167,43 @@ def test_pick_rules():
     assert da.validate_picks(stories(TOPICS)) == []
     assert any("need 5 to 7" in p for p in da.validate_picks(stories(TOPICS + ["Apps", "Demand", "Publisher"])))
     assert any("Duplicate topic" in p for p in da.validate_picks(stories(TOPICS[:4] + ["CTV"])))
-    assert any("need 2" in p for p in da.validate_picks(stories(["CTV", "Web", "Apps", "Demand", "Market Research"])))
+    messy = stories(["CTV", "CTV", "Weather", "Web", "Market Research", "Market Research"])
+    assert [s["topic"] for s in da.drop_rule_breakers(messy)] == ["CTV", "Web", "Market Research", "Market Research"]
+
+
+def test_a_day_without_product_launches_still_sends(monkeypatch, mail):
+    """1 Jan 2027: no launches in the news, and a hard rule for two stopped the digest."""
+    quiet = {"digest_headline": "Quiet", "picks": [{"id": i, "topic": t} for i, t in enumerate(["CTV", "Web", "Apps", "Demand", "Curation"])]}
+    calls = llm(monkeypatch, Resp(content=json.dumps(quiet)), Resp(content=json.dumps(quiet)), Resp(content=json.dumps(make_article())))
+    assert da.main([]) == 0
+    assert len(mail) == 1 and len(calls) == 7  # asked twice for a pick, then wrote 5
+
+
+def test_a_bad_pick_is_trimmed_instead_of_stopping_the_digest(monkeypatch):
+    picks = {"picks": [{"id": i, "topic": t} for i, t in enumerate(["CTV", "CTV", "Web", "Apps", "Demand"])]}
+    bad = Resp(content=json.dumps(picks))
+    llm(monkeypatch, bad, bad, bad, Resp(content=json.dumps(make_article())))
+    assert [a["topic"] for a in da.research_digest({"articles": []})["articles"]] == ["CTV", "Web", "Apps", "Demand"]
+
+
+def test_one_story_that_fails_does_not_stop_the_rest(monkeypatch):
+    good_model(monkeypatch)
+    real = da.write_story
+
+    def flaky(story, sources, deadline):
+        if story["title"] == "S1":
+            raise RuntimeError("timed out")
+        return real(story, sources, deadline)
+    monkeypatch.setattr(da, "write_story", flaky)
+    assert len(da.research_digest({"articles": []})["articles"]) == 4
+
+
+def test_one_busy_feed_does_not_crowd_out_the_rest():
+    busy = [{"source": "Busy", "n": i} for i in range(40)]
+    quiet = [{"source": "Quiet", "n": i} for i in range(3)]
+    picked = da.spread(busy + quiet)
+    assert len(picked) == da.MAX_CANDIDATES_TO_LLM
+    assert [c for c in picked if c["source"] == "Quiet"] == quiet
 
 
 def test_invented_numbers_are_rejected(monkeypatch, mail):
